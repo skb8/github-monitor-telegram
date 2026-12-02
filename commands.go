@@ -15,21 +15,30 @@ import (
 
 const help = `Мониторинг GitHub
 
-/add owner/repo — добавить репозиторий. Можно отправить ссылку GitHub после /add.
+/menu — открыть меню с кнопками
+/add owner/repo — добавить репозиторий. Вместо имени можно указать ссылку GitHub.
 /list — показать настройки репозиториев
 /branches owner/repo main release/v2 — отслеживать указанные ветки
 /branches owner/repo * — отслеживать все ветки
 /pr owner/repo on|off — включить или выключить уведомления о PR
 /interval owner/repo 10m — задать интервал (например, 1m30s или 2h, минимум 1m)
 /remove owner/repo — удалить репозиторий
+/cancel — отменить ввод и вернуться к списку
 
 По умолчанию отслеживаются все ветки и PR, проверка каждые 10 минут.`
 
-var (
-	repoPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+$`)
-	errInvalidRepo = errors.New("укажи репозиторий в формате owner/repo или https://github.com/owner/repo")
-	errRepoExists  = errors.New("репозиторий уже отслеживается")
-	errRepoMissing = errors.New("этот репозиторий пока не отслеживается")
+var repoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+$`)
+
+type userError string
+
+func (e userError) Error() string { return string(e) }
+
+const (
+	errInvalidRepo = userError("Укажи репозиторий в формате owner/repo или https://github.com/owner/repo.")
+	errRepoExists  = userError("Репозиторий уже отслеживается.")
+	errRepoMissing = userError("Этот репозиторий пока не отслеживается.")
+	errBranches    = userError("Укажи названия веток через пробел или * для всех веток.")
+	errInterval    = userError("Укажи интервал с точностью до секунды, не меньше 1m. Примеры: 10m, 1m30s, 2h.")
 )
 
 type bot struct {
@@ -61,7 +70,7 @@ func (b *bot) command(ctx context.Context, text string) string {
 	if len(args) == 0 || !strings.HasPrefix(args[0], "/") {
 		return ""
 	}
-	command, _, _ := strings.Cut(args[0], "@")
+	command := commandName(args[0])
 	switch command {
 	case "/start", "/help":
 		return help
@@ -70,8 +79,13 @@ func (b *bot) command(ctx context.Context, text string) string {
 	case "/add", "/remove", "/branches", "/pr", "/interval":
 		return b.repositoryCommand(ctx, command, args[1:])
 	default:
-		return "Команды бота доступны в /help."
+		return "Меню доступно в /menu, команды — в /help."
 	}
+}
+
+func commandName(firstWord string) string {
+	command, _, _ := strings.Cut(firstWord, "@")
+	return command
 }
 
 func (b *bot) listRepositories() string {
@@ -104,102 +118,69 @@ func (b *bot) repositoryCommand(ctx context.Context, command string, args []stri
 		((command == "/pr" || command == "/interval") && len(args) != 2) || (command == "/branches" && len(args) < 2) {
 		return syntax[command]
 	}
+	if command == "/add" {
+		name, err := b.addRepository(ctx, args[0])
+		return settingsReply(err, "Добавлен "+name+". Все ветки и PR, интервал 10 минут. Настройки доступны в /menu.")
+	}
 	name, err := normalizeRepository(args[0])
 	if err != nil {
 		return err.Error()
 	}
-	if command == "/add" {
-		return b.addRepository(ctx, name)
-	}
-	if command == "/remove" {
-		err := b.store.update(name, func(repo *repository) (*repository, error) {
-			if repo == nil {
-				return nil, errRepoMissing
-			}
-			return nil, nil
-		})
-		return settingsReply(err, name+" удалён из списка отслеживания.")
-	}
-
-	var apply func(*repository) string
 	switch command {
+	case "/remove":
+		return settingsReply(b.removeRepository(name), name+" удалён из списка отслеживания.")
 	case "/branches":
-		selected := args[1:]
-		if len(selected) == 1 && selected[0] == "*" {
-			selected = nil
-		}
-		if slices.Contains(selected, "*") {
+		selected, err := parseBranches(args[1:])
+		if err != nil {
 			return syntax[command]
 		}
-		slices.Sort(selected)
-		selected = slices.Compact(selected)
-		apply = func(repo *repository) string {
-			if !slices.Equal(repo.Branches, selected) {
-				repo.Branches = selected
-				repo.Pulls = pullState{}
-				repo.NextCheck = time.Time{}
-			}
-			return "Ветки: " + branchLabel(selected)
-		}
+		return settingsReply(b.setBranches(name, selected), name+"\nВетки: "+branchLabel(selected))
 	case "/pr":
 		if args[1] != "on" && args[1] != "off" {
 			return syntax[command]
 		}
 		enabled := args[1] == "on"
-		apply = func(repo *repository) string {
-			if repo.NotifyPR != enabled {
-				repo.NotifyPR = enabled
-				repo.Pulls = pullState{}
-				if enabled {
-					repo.NextCheck = time.Time{}
-				}
-			}
-			return "Уведомления о PR: " + prLabel(enabled)
-		}
+		return settingsReply(b.setPR(name, enabled), name+"\nУведомления о PR: "+prLabel(enabled))
 	case "/interval":
-		interval, err := time.ParseDuration(args[1])
-		if err != nil || interval < time.Minute || interval%time.Second != 0 {
-			return "Укажи интервал с точностью до секунды, не меньше 1m. Пример: /interval owner/repo 10m"
+		interval, err := parseInterval(args[1])
+		if err != nil {
+			return err.Error()
 		}
-		apply = func(repo *repository) string {
-			repo.IntervalSeconds = int64(interval / time.Second)
-			if !repo.NextCheck.IsZero() {
-				repo.NextCheck = time.Now().Add(interval)
-			}
-			return "Интервал: " + intervalLabel(repo.IntervalSeconds)
-		}
+		return settingsReply(b.setInterval(name, interval), name+"\nИнтервал: "+interval.String())
 	}
-	var reply string
-	err = b.store.update(name, func(repo *repository) (*repository, error) {
-		if repo == nil {
-			return nil, errRepoMissing
-		}
-		next := *repo
-		reply = apply(&next)
-		return &next, nil
-	})
-	return settingsReply(err, name+"\n"+reply)
+	return ""
 }
 
-func (b *bot) addRepository(ctx context.Context, name string) string {
+func parseBranches(branches []string) ([]string, error) {
+	if len(branches) == 1 && branches[0] == "*" {
+		return nil, nil
+	}
+	if len(branches) == 0 || slices.Contains(branches, "*") {
+		return nil, errBranches
+	}
+	return branches, nil
+}
+
+func parseInterval(text string) (time.Duration, error) {
+	interval, err := time.ParseDuration(text)
+	if err != nil || interval < time.Minute || interval%time.Second != 0 {
+		return 0, errInterval
+	}
+	return interval, nil
+}
+
+func (b *bot) addRepository(ctx context.Context, input string) (string, error) {
+	name, err := normalizeRepository(input)
+	if err != nil {
+		return "", err
+	}
 	if b.store.repositories()[name] != nil {
-		return errRepoExists.Error()
+		return "", errRepoExists
 	}
 	canonical, err := b.github.repositoryName(ctx, name)
 	if err != nil {
 		log.Printf("Find GitHub repository %s: %v", name, err)
-		var apiErr *githubError
-		if errors.As(err, &apiErr) {
-			switch {
-			case !apiErr.retry.IsZero():
-				return "Достигнут лимит запросов GitHub. Повтори после " + apiErr.retry.UTC().Format("15:04 UTC") + "."
-			case apiErr.status == http.StatusNotFound:
-				return "Репозиторий не найден или недоступен. Проверь имя и права токена GitHub."
-			case apiErr.status == http.StatusUnauthorized || apiErr.status == http.StatusForbidden:
-				return "GitHub отклонил запрос. Проверь GITHUB_TOKEN и его права."
-			}
-		}
-		return "Не удалось проверить репозиторий через GitHub. Попробуй ещё раз позже."
+		return "", repositoryLookupError(err)
 	}
 	err = b.store.update(canonical, func(repo *repository) (*repository, error) {
 		if repo != nil {
@@ -207,19 +188,88 @@ func (b *bot) addRepository(ctx context.Context, name string) string {
 		}
 		return &repository{NotifyPR: true, IntervalSeconds: 600}, nil
 	})
-	return settingsReply(err, "Добавлен "+canonical+". Все ветки и PR, интервал 10 минут. Настройки доступны в /help.")
+	return canonical, err
+}
+
+func repositoryLookupError(err error) error {
+	var apiErr *githubError
+	if errors.As(err, &apiErr) {
+		switch {
+		case !apiErr.retry.IsZero():
+			return userError("Достигнут лимит запросов GitHub. Повтори после " + apiErr.retry.UTC().Format("15:04 UTC") + ".")
+		case apiErr.status == http.StatusNotFound:
+			return userError("Репозиторий не найден или недоступен. Проверь имя и права токена GitHub.")
+		case apiErr.status == http.StatusUnauthorized || apiErr.status == http.StatusForbidden:
+			return userError("GitHub отклонил запрос. Проверь GITHUB_TOKEN и его права.")
+		}
+	}
+	return userError("Не удалось проверить репозиторий через GitHub. Попробуй ещё раз позже.")
+}
+
+func (b *bot) removeRepository(name string) error {
+	return b.store.update(name, func(repo *repository) (*repository, error) {
+		if repo == nil {
+			return nil, errRepoMissing
+		}
+		return nil, nil
+	})
+}
+
+func (b *bot) editRepository(name string, apply func(*repository)) error {
+	return b.store.update(name, func(repo *repository) (*repository, error) {
+		if repo == nil {
+			return nil, errRepoMissing
+		}
+		next := *repo
+		apply(&next)
+		return &next, nil
+	})
+}
+
+func (b *bot) setBranches(name string, selected []string) error {
+	selected = slices.Clone(selected)
+	slices.Sort(selected)
+	selected = slices.Compact(selected)
+	return b.editRepository(name, func(repo *repository) {
+		if !slices.Equal(repo.Branches, selected) {
+			repo.Branches = selected
+			repo.Pulls = pullState{}
+			repo.NextCheck = time.Time{}
+		}
+	})
+}
+
+func (b *bot) setPR(name string, enabled bool) error {
+	return b.editRepository(name, func(repo *repository) {
+		if repo.NotifyPR != enabled {
+			repo.NotifyPR = enabled
+			repo.Pulls = pullState{}
+			if enabled {
+				repo.NextCheck = time.Time{}
+			}
+		}
+	})
+}
+
+func (b *bot) setInterval(name string, interval time.Duration) error {
+	return b.editRepository(name, func(repo *repository) {
+		repo.IntervalSeconds = int64(interval / time.Second)
+		if !repo.NextCheck.IsZero() {
+			repo.NextCheck = time.Now().Add(interval)
+		}
+	})
 }
 
 func settingsReply(err error, reply string) string {
-	switch {
-	case err == nil:
+	if err == nil {
 		return reply
-	case errors.Is(err, errRepoMissing), errors.Is(err, errRepoExists):
-		return err.Error()
-	default:
-		log.Printf("Save repository settings: %v", err)
-		return "Не удалось сохранить repositories.json. Проверь журнал бота."
 	}
+	var message userError
+	if errors.As(err, &message) {
+		return message.Error()
+	}
+	log.Printf("Save repository settings: %v", err)
+	return "Не удалось сохранить repositories.json. Проверь журнал бота."
 }
 
 func branchLabel(branches []string) string {

@@ -33,17 +33,40 @@ func (e *telegramError) Error() string {
 }
 
 type telegramUpdate struct {
-	ID      int64 `json:"update_id"`
-	Message *struct {
-		Text string `json:"text"`
-		From *struct {
-			ID int64 `json:"id"`
-		} `json:"from"`
-		Chat struct {
-			ID   int64  `json:"id"`
-			Type string `json:"type"`
-		} `json:"chat"`
-	} `json:"message"`
+	ID       int64             `json:"update_id"`
+	Message  *telegramMessage  `json:"message"`
+	Callback *telegramCallback `json:"callback_query"`
+}
+
+type telegramUser struct {
+	ID int64 `json:"id"`
+}
+
+type telegramMessage struct {
+	ID   int64         `json:"message_id"`
+	Text string        `json:"text"`
+	From *telegramUser `json:"from"`
+	Chat struct {
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+}
+
+type telegramCallback struct {
+	ID      string           `json:"id"`
+	From    *telegramUser    `json:"from"`
+	Message *telegramMessage `json:"message"`
+	Data    string           `json:"data"`
+}
+
+type inlineButton struct {
+	Text string `json:"text"`
+	Data string `json:"callback_data"`
+}
+
+func (t *telegramClient) isOwner(message *telegramMessage, sender *telegramUser) bool {
+	return message != nil && sender != nil && sender.ID == t.ownerID &&
+		message.Chat.ID == t.ownerID && message.Chat.Type == "private"
 }
 
 func (t *telegramClient) call(ctx context.Context, method string, params any, result any) error {
@@ -83,22 +106,38 @@ func (t *telegramClient) call(ctx context.Context, method string, params any, re
 }
 
 func (t *telegramClient) send(ctx context.Context, text string) error {
-	return t.call(ctx, "sendMessage", map[string]any{
+	_, err := t.show(ctx, 0, text, nil)
+	return err
+}
+
+func (t *telegramClient) show(ctx context.Context, messageID int64, text string, keyboard [][]inlineButton) (int64, error) {
+	params := map[string]any{
 		"chat_id":              t.ownerID,
 		"text":                 text,
 		"link_preview_options": map[string]bool{"is_disabled": true},
-	}, nil)
+	}
+	if keyboard != nil {
+		params["reply_markup"] = map[string]any{"inline_keyboard": keyboard}
+	}
+	if messageID != 0 {
+		params["message_id"] = messageID
+		return messageID, t.call(ctx, "editMessageText", params, nil)
+	}
+	var result telegramMessage
+	err := t.call(ctx, "sendMessage", params, &result)
+	return result.ID, err
 }
 
 func (b *bot) pollTelegram(ctx context.Context) {
 	var offset int64
 	backoff := time.Second
+	menu := telegramMenu{bot: b}
 	for ctx.Err() == nil {
 		var updates []telegramUpdate
 		err := b.telegram.call(ctx, "getUpdates", map[string]any{
 			"offset":          offset,
 			"timeout":         30,
-			"allowed_updates": []string{"message"},
+			"allowed_updates": []string{"message", "callback_query"},
 		}, &updates)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -114,16 +153,15 @@ func (b *bot) pollTelegram(ctx context.Context) {
 				return
 			}
 			offset = max(offset, update.ID+1)
-			msg := update.Message
-			if msg == nil || msg.From == nil || msg.From.ID != b.telegram.ownerID ||
-				msg.Chat.ID != b.telegram.ownerID || msg.Chat.Type != "private" {
-				continue
+			var err error
+			switch {
+			case update.Callback != nil && b.telegram.isOwner(update.Callback.Message, update.Callback.From):
+				err = menu.callback(ctx, update.Callback)
+			case update.Message != nil && b.telegram.isOwner(update.Message, update.Message.From):
+				err = menu.message(ctx, update.Message.Text)
 			}
-			for _, reply := range splitMessages(b.command(ctx, msg.Text)) {
-				if err := b.telegram.send(ctx, reply); err != nil && ctx.Err() == nil {
-					log.Printf("Reply to Telegram command: %v", err)
-					break
-				}
+			if err != nil && ctx.Err() == nil {
+				log.Printf("Handle Telegram update: %v", err)
 			}
 		}
 	}
