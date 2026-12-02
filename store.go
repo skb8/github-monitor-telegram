@@ -19,12 +19,17 @@ const (
 var errRepoChanged = errors.New("repository settings changed during the check")
 
 type repository struct {
-	Branches        []string                `json:"branches"`
-	NotifyPR        bool                    `json:"notify_pr"`
-	IntervalSeconds int64                   `json:"interval_seconds"`
-	NextCheck       time.Time               `json:"next_check,omitzero"`
-	BranchPages     map[string]page[branch] `json:"branch_pages,omitempty"`
-	Pulls           pullState               `json:"pulls,omitzero"`
+	Branches        []string                 `json:"branches"`
+	NotifyPR        bool                     `json:"notify_pr"`
+	NotifyReleases  bool                     `json:"notify_releases,omitempty"`
+	NotifyActions   bool                     `json:"notify_actions,omitempty"`
+	IntervalSeconds int64                    `json:"interval_seconds"`
+	NextCheck       time.Time                `json:"next_check,omitzero"`
+	BranchPages     map[string]page[branch]  `json:"branch_pages,omitempty"`
+	PendingBranches map[string]string        `json:"pending_branches,omitempty"`
+	Pulls           pullState                `json:"pulls,omitzero"`
+	ReleasePages    map[string]page[release] `json:"release_pages,omitempty"`
+	Actions         workflowState            `json:"actions,omitzero"`
 }
 
 type persistedState struct {

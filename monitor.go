@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -45,7 +43,7 @@ func (b *bot) monitor(ctx context.Context) {
 			if !deliveryAt.After(now) {
 				delay := time.Second
 				if !delivered {
-					err := b.telegram.send(ctx, message)
+					err := b.telegram.sendNotification(ctx, message)
 					delivered = err == nil
 					if err != nil && ctx.Err() == nil {
 						log.Printf("Deliver Telegram notification: %v", err)
@@ -104,7 +102,7 @@ func (b *bot) checkRepository(ctx context.Context, name string, previous *reposi
 		recordError("branches", err)
 	} else {
 		next.BranchPages = branchPages
-		messages = branchChanges(name, previous, branchPages)
+		messages, next.PendingBranches = b.github.branchChanges(ctx, name, previous, branchPages, recordError)
 	}
 	if previous.NotifyPR && ctx.Err() == nil {
 		pulls, changes, err := b.github.pullChanges(ctx, name, previous)
@@ -115,31 +113,34 @@ func (b *bot) checkRepository(ctx context.Context, name string, previous *reposi
 			messages = append(messages, changes...)
 		}
 	}
+	if previous.NotifyReleases && ctx.Err() == nil {
+		pages, changes, err := b.github.releaseChanges(ctx, name, previous.ReleasePages)
+		if err != nil {
+			recordError("releases", err)
+		} else {
+			next.ReleasePages = pages
+			messages = append(messages, changes...)
+		}
+	}
+	if previous.NotifyActions && ctx.Err() == nil {
+		actions, changes, err := b.github.workflowChanges(ctx, name, previous.Actions, recordError)
+		if err != nil {
+			recordError("workflow runs", err)
+		} else {
+			next.Actions = actions
+			messages = append(messages, changes...)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	next.NextCheck = maxTime(time.Now().Add(time.Duration(next.IntervalSeconds)*time.Second), retryAt)
-	if len(messages) > 0 {
-		messages = splitMessages(name + "\n\n" + strings.Join(messages, "\n\n"))
-	}
-	return b.store.finishCheck(name, previous, &next, messages)
+	return b.store.finishCheck(name, previous, &next, groupNotifications(name, messages))
 }
 
 func (g *githubClient) branchPages(ctx context.Context, name string, cached map[string]page[branch]) (map[string]page[branch], error) {
-	pages := make(map[string]page[branch])
 	path := "/repos/" + name + "/branches?per_page=" + strconv.Itoa(githubPageSize)
-	for path != "" {
-		if _, visited := pages[path]; visited {
-			return nil, errors.New("GitHub returned a repeated branches page")
-		}
-		result, err := fetchPage(ctx, g, path, cached[path])
-		if err != nil {
-			return nil, err
-		}
-		pages[path] = result
-		path = result.Next
-	}
-	return pages, nil
+	return fetchPages(ctx, g, path, cached)
 }
 
 func branchHeads(pages map[string]page[branch], selected []string) map[string]string {
@@ -154,45 +155,35 @@ func branchHeads(pages map[string]page[branch], selected []string) map[string]st
 	return heads
 }
 
-func branchChanges(name string, repo *repository, pages map[string]page[branch]) []string {
-	if repo.BranchPages == nil {
-		return nil
-	}
-	before := branchHeads(repo.BranchPages, repo.Branches)
-	after := branchHeads(pages, repo.Branches)
-	changes := make(map[string]string)
-	for branch, sha := range after {
-		link := "https://github.com/" + name + "/commit/" + url.PathEscape(sha)
-		switch old, exists := before[branch]; {
-		case !exists:
-			changes[branch] = fmt.Sprintf("Ветка %s создана (%s)\n%s", branch, shortSHA(sha), link)
-		case old != sha:
-			changes[branch] = fmt.Sprintf("Ветка %s обновилась (%s → %s)\n%s", branch, shortSHA(old), shortSHA(sha), link)
-		}
-	}
-	for branch := range before {
-		if _, exists := after[branch]; !exists {
-			changes[branch] = fmt.Sprintf("Ветка %s удалена", branch)
-		}
-	}
-	branches := make([]string, 0, len(changes))
-	for branch := range changes {
-		branches = append(branches, branch)
-	}
-	slices.Sort(branches)
-	messages := make([]string, 0, len(changes))
-	for _, branch := range branches {
-		messages = append(messages, changes[branch])
-	}
-	return messages
-}
-
 func tracksBranch(selected []string, name string) bool {
 	return len(selected) == 0 || slices.Contains(selected, name)
 }
 
 func shortSHA(sha string) string {
 	return sha[:min(8, len(sha))]
+}
+
+func groupNotifications(name string, changes []string) []string {
+	header := name + "\n\n"
+	var messages []string
+	var current string
+	for _, change := range changes {
+		if current == "" {
+			current = header + change
+			continue
+		}
+		combined := current + "\n\n" + change
+		if telegramMessageFits(combined) {
+			current = combined
+		} else {
+			messages = append(messages, current)
+			current = header + change
+		}
+	}
+	if current != "" {
+		messages = append(messages, current)
+	}
+	return messages
 }
 
 type pullEvent struct {

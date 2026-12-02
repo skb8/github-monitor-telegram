@@ -146,19 +146,27 @@ func (m *telegramMenu) repository(ctx context.Context, name, notice string) erro
 		}
 		return m.repositories(ctx, 0, notice)
 	}
-	text := fmt.Sprintf("%s\n\nВетки: %s\nУведомления о PR: %s\nИнтервал: %s",
-		name, shortLabel(branchLabel(repo.Branches), 180), prLabel(repo.NotifyPR), intervalLabel(repo.IntervalSeconds))
-	toggle := "Включить PR"
-	if repo.NotifyPR {
-		toggle = "Выключить PR"
+	text := fmt.Sprintf("%s\n\nВетки: %s\nУведомления о PR: %s\nРелизы: %s\nGitHub Actions: %s\nИнтервал: %s",
+		name, shortLabel(branchLabel(repo.Branches), 180), prLabel(repo.NotifyPR), prLabel(repo.NotifyReleases),
+		prLabel(repo.NotifyActions), intervalLabel(repo.IntervalSeconds))
+	toggle := func(label string, enabled bool, set func(string, bool) error) menuChoice {
+		verb := "Включить "
+		if enabled {
+			verb = "Выключить "
+		}
+		return menuChoice{verb + label, func(ctx context.Context) error {
+			err := set(name, !enabled)
+			return m.repository(ctx, name, settingsReply(err, ""))
+		}}
 	}
 	return m.show(ctx, menuText(text, notice),
 		[]menuChoice{
 			{"Ветки", func(ctx context.Context) error { return m.branches(ctx, name) }},
-			{toggle, func(ctx context.Context) error {
-				err := m.bot.setPR(name, !repo.NotifyPR)
-				return m.repository(ctx, name, settingsReply(err, ""))
-			}},
+			toggle("PR", repo.NotifyPR, m.bot.setPR),
+		},
+		[]menuChoice{
+			toggle("релизы", repo.NotifyReleases, m.bot.setReleases),
+			toggle("Actions", repo.NotifyActions, m.bot.setActions),
 		},
 		[]menuChoice{{"Интервал", func(ctx context.Context) error { return m.intervals(ctx, name) }}},
 		[]menuChoice{

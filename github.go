@@ -175,8 +175,12 @@ func (g *githubClient) responseError(res *http.Response, now time.Time) error {
 }
 
 func fetchPage[T any](ctx context.Context, github *githubClient, path string, cached page[T]) (page[T], error) {
+	return fetchPageWith(ctx, github, path, cached, func(items *[]T) any { return items })
+}
+
+func fetchPageWith[T any](ctx context.Context, github *githubClient, path string, cached page[T], target func(*[]T) any) (page[T], error) {
 	var result page[T]
-	response, err := github.get(ctx, path, cached.ETag, &result.Items)
+	response, err := github.get(ctx, path, cached.ETag, target(&result.Items))
 	if err != nil {
 		return result, err
 	}
@@ -207,6 +211,22 @@ func fetchPage[T any](ctx context.Context, github *githubClient, path string, ca
 		result.Next = target.RequestURI()
 	}
 	return result, nil
+}
+
+func fetchPages[T any](ctx context.Context, github *githubClient, path string, cached map[string]page[T]) (map[string]page[T], error) {
+	pages := make(map[string]page[T])
+	for path != "" {
+		if _, visited := pages[path]; visited {
+			return nil, errors.New("GitHub returned a repeated page")
+		}
+		result, err := fetchPage(ctx, github, path, cached[path])
+		if err != nil {
+			return nil, err
+		}
+		pages[path] = result
+		path = result.Next
+	}
+	return pages, nil
 }
 
 func (g *githubClient) nextLink(header string) (string, error) {

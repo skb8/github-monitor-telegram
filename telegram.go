@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -74,11 +78,15 @@ func (t *telegramClient) call(ctx context.Context, method string, params any, re
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.base+"/"+method, bytes.NewReader(data))
+	return t.request(ctx, method, "application/json", bytes.NewReader(data), result)
+}
+
+func (t *telegramClient) request(ctx context.Context, method, contentType string, data io.Reader, result any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.base+"/"+method, data)
 	if err != nil {
 		return errors.New("build Telegram request")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	res, err := t.http.Do(req)
 	if err != nil {
 		var transportErr *url.Error
@@ -108,6 +116,46 @@ func (t *telegramClient) call(ctx context.Context, method string, params any, re
 func (t *telegramClient) send(ctx context.Context, text string) error {
 	_, err := t.show(ctx, 0, text, nil)
 	return err
+}
+
+func (t *telegramClient) sendNotification(ctx context.Context, text string) error {
+	if telegramMessageFits(text) {
+		return t.send(ctx, text)
+	}
+
+	// Keep a long commit batch together in a single document message.
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("chat_id", strconv.FormatInt(t.ownerID, 10)); err != nil {
+		return err
+	}
+	lines := strings.SplitN(text, "\n", 5)
+	caption := shortLabel(strings.Join(lines[:min(4, len(lines))], "\n"), 400) + "\n\nПолный список изменений в файле."
+	if err := writer.WriteField("caption", caption); err != nil {
+		return err
+	}
+	file, err := writer.CreateFormFile("document", "commits.txt")
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(file, text); err != nil {
+		return err
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	return t.request(ctx, "sendDocument", writer.FormDataContentType(), &body, nil)
+}
+
+func telegramMessageFits(text string) bool {
+	length := 0
+	for _, char := range text {
+		length += utf16.RuneLen(char)
+		if length > 4096 {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *telegramClient) show(ctx context.Context, messageID int64, text string, keyboard [][]inlineButton) (int64, error) {

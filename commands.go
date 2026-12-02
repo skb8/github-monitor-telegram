@@ -21,6 +21,8 @@ const help = `Мониторинг GitHub
 /branches owner/repo main release/v2 — отслеживать указанные ветки
 /branches owner/repo * — отслеживать все ветки
 /pr owner/repo on|off — включить или выключить уведомления о PR
+/releases owner/repo on|off — уведомления о публикации релизов
+/actions owner/repo on|off — уведомления о завершении GitHub Actions
 /interval owner/repo 10m — задать интервал (например, 1m30s или 2h, минимум 1m)
 /remove owner/repo — удалить репозиторий
 /cancel — отменить ввод и вернуться к списку
@@ -76,7 +78,7 @@ func (b *bot) command(ctx context.Context, text string) string {
 		return help
 	case "/list":
 		return b.listRepositories()
-	case "/add", "/remove", "/branches", "/pr", "/interval":
+	case "/add", "/remove", "/branches", "/pr", "/releases", "/actions", "/interval":
 		return b.repositoryCommand(ctx, command, args[1:])
 	default:
 		return "Меню доступно в /menu, команды — в /help."
@@ -101,7 +103,8 @@ func (b *bot) listRepositories() string {
 	var list strings.Builder
 	for _, name := range names {
 		repo := repos[name]
-		fmt.Fprintf(&list, "%s\nВетки: %s · PR: %s · Интервал: %s\n\n", name, branchLabel(repo.Branches), prLabel(repo.NotifyPR), intervalLabel(repo.IntervalSeconds))
+		fmt.Fprintf(&list, "%s\nВетки: %s · PR: %s · Релизы: %s · Actions: %s · Интервал: %s\n\n",
+			name, branchLabel(repo.Branches), prLabel(repo.NotifyPR), prLabel(repo.NotifyReleases), prLabel(repo.NotifyActions), intervalLabel(repo.IntervalSeconds))
 	}
 	return strings.TrimSpace(list.String())
 }
@@ -112,10 +115,13 @@ func (b *bot) repositoryCommand(ctx context.Context, command string, args []stri
 		"/remove":   "/remove owner/repo",
 		"/branches": "/branches owner/repo * или /branches owner/repo main release/v2",
 		"/pr":       "/pr owner/repo on|off",
+		"/releases": "/releases owner/repo on|off",
+		"/actions":  "/actions owner/repo on|off",
 		"/interval": "/interval owner/repo 10m",
 	}
 	if len(args) == 0 || ((command == "/add" || command == "/remove") && len(args) != 1) ||
-		((command == "/pr" || command == "/interval") && len(args) != 2) || (command == "/branches" && len(args) < 2) {
+		((command == "/pr" || command == "/releases" || command == "/actions" || command == "/interval") && len(args) != 2) ||
+		(command == "/branches" && len(args) < 2) {
 		return syntax[command]
 	}
 	if command == "/add" {
@@ -135,12 +141,19 @@ func (b *bot) repositoryCommand(ctx context.Context, command string, args []stri
 			return syntax[command]
 		}
 		return settingsReply(b.setBranches(name, selected), name+"\nВетки: "+branchLabel(selected))
-	case "/pr":
+	case "/pr", "/releases", "/actions":
 		if args[1] != "on" && args[1] != "off" {
 			return syntax[command]
 		}
 		enabled := args[1] == "on"
-		return settingsReply(b.setPR(name, enabled), name+"\nУведомления о PR: "+prLabel(enabled))
+		switch command {
+		case "/pr":
+			return settingsReply(b.setPR(name, enabled), name+"\nУведомления о PR: "+prLabel(enabled))
+		case "/releases":
+			return settingsReply(b.setReleases(name, enabled), name+"\nУведомления о релизах: "+prLabel(enabled))
+		case "/actions":
+			return settingsReply(b.setActions(name, enabled), name+"\nУведомления о GitHub Actions: "+prLabel(enabled))
+		}
 	case "/interval":
 		interval, err := parseInterval(args[1])
 		if err != nil {
@@ -244,6 +257,30 @@ func (b *bot) setPR(name string, enabled bool) error {
 		if repo.NotifyPR != enabled {
 			repo.NotifyPR = enabled
 			repo.Pulls = pullState{}
+			if enabled {
+				repo.NextCheck = time.Time{}
+			}
+		}
+	})
+}
+
+func (b *bot) setReleases(name string, enabled bool) error {
+	return b.editRepository(name, func(repo *repository) {
+		if repo.NotifyReleases != enabled {
+			repo.NotifyReleases = enabled
+			repo.ReleasePages = nil
+			if enabled {
+				repo.NextCheck = time.Time{}
+			}
+		}
+	})
+}
+
+func (b *bot) setActions(name string, enabled bool) error {
+	return b.editRepository(name, func(repo *repository) {
+		if repo.NotifyActions != enabled {
+			repo.NotifyActions = enabled
+			repo.Actions = workflowState{}
 			if enabled {
 				repo.NextCheck = time.Time{}
 			}

@@ -40,7 +40,9 @@ func TestInlineMenuThroughTelegram(t *testing.T) {
 		{wantBody: "Уведомления о PR: вкл", button: "Выключить PR", chatType: "group"},
 		{wantBody: "Уведомления о PR: вкл", button: "Выключить PR"},
 		{wantBody: "Уведомления о PR: выкл", stale: true},
-		{wantBody: "Уведомления о PR: выкл", button: "Ветки"},
+		{wantBody: "Уведомления о PR: выкл", button: "Включить релизы"},
+		{wantBody: "Релизы: вкл", button: "Включить Actions"},
+		{wantBody: "GitHub Actions: вкл", button: "Ветки"},
 		{wantBody: "Выбери ветки", button: "main"},
 		{wantBody: "Выбери ветки", button: "Следующая →"},
 		{wantBody: "Выбери ветки", button: "release/"},
@@ -139,8 +141,9 @@ func TestInlineMenuThroughTelegram(t *testing.T) {
 			}
 			if s.wantBody == "Ветки: main, release/" {
 				repo := state.repositories()[name]
-				if repo == nil || !reflect.DeepEqual(repo.Branches, []string{"main", longBranch}) || repo.NotifyPR {
-					t.Errorf("wrong saved branches or PR preference: %+v", repo)
+				if repo == nil || !reflect.DeepEqual(repo.Branches, []string{"main", longBranch}) || repo.NotifyPR ||
+					!repo.NotifyReleases || !repo.NotifyActions {
+					t.Errorf("wrong saved branches or notification preferences: %+v", repo)
 				}
 			}
 			if s.wantBody == "Интервал: 1m30s" {

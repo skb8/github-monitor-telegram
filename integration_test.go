@@ -40,6 +40,7 @@ func TestSettingsReadOptionalGitHubToken(t *testing.T) {
 func TestPollUsesSavedETagsAndNotifiesOnce(t *testing.T) {
 	ctx := t.Context()
 	var step atomic.Int32
+	var compares atomic.Int32
 	repoName := "octocat/demo"
 	var eventSecond atomic.Int64
 
@@ -50,6 +51,18 @@ func TestPollUsesSavedETagsAndNotifiesOnce(t *testing.T) {
 		var tag string
 		var payload string
 		switch r.URL.Path {
+		case "/repos/" + repoName + "/compare/0123456789...9876543210":
+			compares.Add(1)
+			if step.Load() != 1 || r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("unexpected compare request at stage %d: %s", step.Load(), r.URL)
+			}
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `{"total_commits":5,"commits":[{"sha":"abc4","commit":{"message":"Fourth"}},{"sha":"abc5","commit":{"message":"Fifth"}}]}`)
+			} else {
+				w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?per_page=100&page=2>; rel="next"`, r.Host, r.URL.Path))
+				fmt.Fprint(w, `{"total_commits":5,"commits":[{"sha":"abc1","commit":{"message":"First\nHidden body","author":{"name":"Alice"}}},{"sha":"abc2","author":{"login":"bob"},"commit":{"message":"Second"}},{"sha":"abc3","commit":{"message":"Third"}}]}`)
+			}
+			return
 		case "/repos/" + repoName + "/branches":
 			tag = "branches"
 			payload = `[{"name":"main","commit":{"sha":"0123456789"}},{"name":"ignored","commit":{"sha":"aaaa"}}]`
@@ -116,7 +129,9 @@ func TestPollUsesSavedETagsAndNotifiesOnce(t *testing.T) {
 	b.store = state
 	message, ok := state.nextMessage()
 	if !ok || !strings.Contains(message, "Ветка main обновилась") || !strings.Contains(message, "PR #7 открыт") ||
-		!strings.Contains(message, "PR #7 влит") || strings.Contains(message, "ignored") || strings.Contains(message, "#8") {
+		!strings.Contains(message, "PR #7 влит") || strings.Contains(message, "ignored") || strings.Contains(message, "#8") ||
+		!strings.Contains(message, "Коммиты (5)\n• abc1 First — Alice\n• abc2 Second — bob\n• abc3 Third\n• abc4 Fourth\n• abc5 Fifth") ||
+		strings.Contains(message, "Hidden body") {
 		t.Fatalf("unexpected persisted notification: %q", message)
 	}
 	if err := state.acknowledgeMessage(); err != nil {
@@ -129,6 +144,9 @@ func TestPollUsesSavedETagsAndNotifiesOnce(t *testing.T) {
 	}
 	if _, ok := state.nextMessage(); ok {
 		t.Fatal("304 responses queued a duplicate notification")
+	}
+	if compares.Load() != 2 {
+		t.Errorf("expected two pages for a single comparison, got %d requests", compares.Load())
 	}
 }
 
