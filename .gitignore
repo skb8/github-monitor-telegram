@@ -1,0 +1,6 @@
+/.env
+/repositories.json
+/.repositories-*.json
+/github-monitor-telegram
+/github-monitor-telegram.exe
+/dist/

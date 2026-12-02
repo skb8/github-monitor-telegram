@@ -1,0 +1,65 @@
+name: Build binaries
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, arch: amd64, target: linux-amd64}
+          - {os: linux, arch: arm64, target: linux-arm64}
+          - {os: linux, arch: arm, goarm: '7', target: linux-armv7}
+          - {os: darwin, arch: amd64, target: macos-amd64}
+          - {os: darwin, arch: arm64, target: macos-arm64}
+          - {os: windows, arch: amd64, target: windows-amd64}
+          - {os: windows, arch: arm64, target: windows-arm64}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build and package
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          GOARM: ${{ matrix.goarm }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name=github-monitor-telegram
+          mkdir -p package dist
+          cp .env.example README.md package/
+          if [[ "$GOOS" == windows ]]; then
+            go build -trimpath -o "package/$name.exe" .
+            (cd package && zip -q "../dist/$name-$TARGET.zip" "$name.exe" .env.example README.md)
+          else
+            go build -trimpath -o "package/$name" .
+            tar -C package -czf "dist/$name-$TARGET.tar.gz" "$name" .env.example README.md
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/*
+          archive: false
+          if-no-files-found: error
